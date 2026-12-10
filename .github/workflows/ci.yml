@@ -4,7 +4,7 @@ on:
     branches:
       - master
   schedule:
-    - cron: 0 3,15 * * *
+    - cron: 7 */6 * * *
   workflow_dispatch:
     inputs:
       zyte:
@@ -17,12 +17,78 @@ on:
         default: true
       purge_geocode:
         type: boolean
+      auto_scheduled:
+        description: ottrec-scraper.timer # see github.com/ottrec/infra
+        type: boolean
+
+env:
+  EVENT: ${{ (github.event_name == 'workflow_dispatch' && inputs.auto_scheduled) && 'schedule' || github.event_name }}
 
 concurrency:
   group: cache
   cancel-in-progress: false
 
 jobs:
+  check:
+    name: Check schedule
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - uses: actions/github-script@v9
+        id: check
+        with:
+          script: |
+            if (context.eventName !== 'schedule') {
+              core.info(`event is ${context.eventName}, running`)
+              return core.setOutput('run', 'true')
+            }
+
+            // The workflow is normally dispatched at least every 12h by
+            // ottrec-scraper.timer. I do it that way to keep the timing
+            // more consistent since scheduled workflows usually vary by
+            // multiple hours.
+            const since = new Date(Date.now() - 12.5*60*60000)
+            core.info(`checking runs since ${since.toISOString()}`)
+
+            const CACHE_JOB = 'Update cached pages'
+            let covered
+            try {
+              const {data: self} = await github.rest.actions.getWorkflowRun({...context.repo, run_id: context.runId})
+              const {data} = await github.rest.actions.listWorkflowRuns({
+                ...context.repo,
+                workflow_id: self.workflow_id,
+                created: '>=' + since.toISOString(),
+                exclude_pull_requests: true,
+                per_page: 100,
+              })
+              for (const r of data.workflow_runs) {
+                if (r.id === context.runId) continue
+                if (r.status === 'completed' && r.conclusion !== 'success') continue
+                if (r.event === 'schedule') {
+                  // skipped scheduled runs also succeed
+                  const {data: {jobs}} = await github.rest.actions.listJobsForWorkflowRun({...context.repo, run_id: r.id, per_page: 100})
+                  const job = jobs.find((j) => j.name === CACHE_JOB)
+                  if (!job && r.status === 'completed') throw new Error(`run ${r.id} has no job named ${CACHE_JOB}`)
+                  if (!job || job.conclusion === 'skipped') continue
+                } else if (r.event !== 'workflow_dispatch') {
+                  continue // push runs are partial updates
+                }
+                covered = r
+                break
+              }
+            } catch (ex) {
+              covered = undefined
+              core.warning(`failed to check workflow runs, running anyway: ${ex}`)
+            }
+
+            if (covered) {
+              core.info(`skipping: run ${covered.id} (${covered.event}) created ${covered.created_at} is ${covered.status} ${covered.conclusion || ''}`)
+            }
+            core.setOutput('run', covered ? 'false' : 'true')
+
   test:
     name: Test
     runs-on: ubuntu-latest
@@ -34,10 +100,10 @@ jobs:
       - run: go test -v ./...
 
   cache:
-    needs: [test]
+    needs: [test, check]
     name: Update cached pages
     runs-on: ubuntu-latest
-    if: ${{ github.repository == 'ottrec/scraper' }}
+    if: ${{ github.repository == 'ottrec/scraper' && (github.event_name != 'schedule' || needs.check.outputs.run == 'true') }}
     steps:
       - name: Checkout scraper
         uses: actions/checkout@v6
@@ -57,8 +123,8 @@ jobs:
 
       - run: go run ./scraper -cache cache -geocodio -fetch
           ${{ case(inputs.zyte == true, '-zyte 150', '') }}
-          ${{ case(inputs.purge_listing == true || github.event_name == 'schedule', '-cache.purge.listing', '') }}
-          ${{ case(inputs.purge_facility == true || github.event_name == 'schedule', '-cache.purge.facility', '') }}
+          ${{ case(inputs.purge_listing == true || env.EVENT == 'schedule', '-cache.purge.listing', '') }}
+          ${{ case(inputs.purge_facility == true || env.EVENT == 'schedule', '-cache.purge.facility', '') }}
           ${{ case(inputs.purge_geocode == true, '-cache.purge.geocode', '') }}
         env:
           ZYTE_APIKEY: ${{ secrets.zyte_apikey }}
@@ -69,7 +135,7 @@ jobs:
       - uses: pgaskin/push-signed-commits@v1
         with:
           path: cache
-          commit-message: ${{ case(github.event_name == 'schedule', 'full', github.event_name == 'workflow_dispatch', 'manual', 'partial') }} update (${{github.event_name}} ${{github.repository}}@${{github.sha}})
+          commit-message: ${{ case(env.EVENT == 'schedule', 'full', env.EVENT == 'workflow_dispatch', 'manual', 'partial') }} update (${{env.EVENT}} ${{github.repository}}@${{github.sha}})
           repository: ottrec/data
           branch: cache
           app-id: ${{ vars.OTTREC_SCRAPER_APP_ID }}
@@ -137,7 +203,7 @@ jobs:
         with:
           path: data
           commit-message: |
-            update (${{github.event_name}} ${{github.repository}}@${{github.sha}}, ${{steps.meta.outputs.cache}})
+            update (${{env.EVENT}} ${{github.repository}}@${{github.sha}}, ${{steps.meta.outputs.cache}})
 
             ${{steps.meta.outputs.body}}
           repository: ottrec/data
