@@ -257,22 +257,22 @@ func run(ctx context.Context) error {
 			return err
 		}
 
-		content, err := scrapeMainContentBlock(doc)
+		listingPage, err := extractListingPage(doc)
 		if err != nil {
 			return err
 		}
 
-		nextURL, err := scrapePagerNext(doc, content)
-		if err != nil {
-			return err
-		}
+		for _, place := range listingPage.Items {
+			var (
+				name    = normalizeText(place.Name, false, false)
+				address = normalizeText(place.Address, true, false)
+			)
 
-		if err := scrapePlaceListings(doc, content, func(u *url.URL, name, address string) error {
 			var facility schema.Facility_builder
 			facility.Name = name
 			facility.Address = address
 			facility.Source = schema.Source_builder{
-				Url: u.String(),
+				Url: place.URL.String(),
 			}.Build()
 			facilities++
 
@@ -304,88 +304,51 @@ func run(ctx context.Context) error {
 				}
 			}
 
-			doc, date, err := fetchPage(ctx, CacheCategoryFacility, u.String())
+			doc, date, err := fetchPage(ctx, CacheCategoryFacility, place.URL.String())
 			if err != nil {
 				slog.Warn("failed to fetch place", "name", name, "error", err)
 				facility.XErrors = append(facility.XErrors, fmt.Sprintf("failed to fetch data: %v", err))
 				data.Facilities = append(data.Facilities, facility.Build())
-				return nil
-			} else {
-				slog.Info("got place", "name", name)
+				continue
 			}
+			slog.Info("got place", "name", name)
 			if !date.IsZero() {
 				facility.Source.SetXDate(timestamppb.New(date))
 			}
 			if !*Scrape {
-				return nil
+				continue
 			}
-			if err := func() error {
-				content, err := scrapeMainContentBlock(doc)
-				if err != nil {
-					if tmp, err := url.Parse(cur); err == nil && !strings.EqualFold(doc.Url.Hostname(), tmp.Hostname()) {
-						switch doc.Url.Hostname() {
-						case "meridiancentrepointe.com", "shenkmanarts.ca":
-							return nil // ignore
-						}
-						return fmt.Errorf("facility page %q is not a City of Ottawa webpage", doc.Url)
+
+			page, err := extractFacilityPage(doc)
+			if err != nil {
+				if tmp, err := url.Parse(cur); err == nil && !strings.EqualFold(doc.Url.Hostname(), tmp.Hostname()) {
+					switch doc.Url.Hostname() {
+					case "meridiancentrepointe.com", "shenkmanarts.ca":
+						data.Facilities = append(data.Facilities, facility.Build())
+						continue // ignore
 					}
-					return err
+					err = fmt.Errorf("facility page %q is not a City of Ottawa webpage", doc.Url)
 				}
-
-				node, err := findOne(content, `.node.node--type-place`, "place node")
-				if err != nil {
-					return err
-				}
-
-				if field, err := scrapeNodeField(node, "description", "text-long", false, true); err != nil {
-					facility.XErrors = append(facility.XErrors, fmt.Sprintf("extract facility description: %v", err))
-				} else {
-					facility.Description = strings.Join(strings.Fields(field.Text()), " ")
-				}
-
-				if field, err := scrapeNodeField(node, "notification-details", "text-long", false, true); err != nil {
-					facility.XErrors = append(facility.XErrors, fmt.Sprintf("extract facility notifications: %v", err))
-				} else if raw, err := field.Html(); err != nil {
-					facility.XErrors = append(facility.XErrors, fmt.Sprintf("extract facility notifications: %v", err))
-				} else {
-					facility.NotificationsHtml = raw
-				}
-
-				if field, err := scrapeNodeField(node, "hours-details", "text-long", false, true); err != nil {
-					facility.XErrors = append(facility.XErrors, fmt.Sprintf("extract facility notifications: %v", err))
-				} else if raw, err := field.Html(); err != nil {
-					facility.XErrors = append(facility.XErrors, fmt.Sprintf("extract facility notifications: %v", err))
-				} else {
-					facility.SpecialHoursHtml = raw
-				}
-
-				if err := scrapeCollapseSections(node, func(label string, content *goquery.Selection) error {
-					if !strings.Contains(label, "drop-in") && !strings.Contains(label, "schedule") && content.Find(`a[href*="reservation.frontdesksuite"],p:contains("schedules listed in the charts below"),th:contains("Monday")`).Length() == 0 {
-						return nil // probably not a schedule group
-					}
-					group, xerrs := scrapeScheduleGroup(doc, facility.Name, label, content)
-					facility.XErrors = append(facility.XErrors, xerrs...)
-					facility.ScheduleGroups = append(facility.ScheduleGroups, group)
-					return nil
-				}); err != nil {
-					return err
-				}
-
-				return nil
-			}(); err != nil {
+			}
+			facility.Description = strings.Join(strings.Fields(page.Description), " ")
+			facility.NotificationsHtml = page.NotificationsHTML
+			facility.SpecialHoursHtml = page.SpecialHoursHTML
+			facility.XErrors = append(facility.XErrors, page.Errors...)
+			for _, section := range page.Sections {
+				group, xerrs := parseScheduleGroup(page, facility.Name, section)
+				facility.XErrors = append(facility.XErrors, xerrs...)
+				facility.ScheduleGroups = append(facility.ScheduleGroups, group)
+			}
+			if err != nil {
 				facility.XErrors = append(facility.XErrors, fmt.Sprintf("failed to extract facility information: %v", err))
 			}
-
 			data.Facilities = append(data.Facilities, facility.Build())
-			return nil
-		}); err != nil {
-			return err
 		}
 
-		if nextURL == nil {
+		if listingPage.Next == nil {
 			break
 		}
-		cur = nextURL.String()
+		cur = listingPage.Next.String()
 	}
 	if facilities < 100 {
 		return fmt.Errorf("less than 100 facilities returned, something might be wrong")
@@ -602,9 +565,14 @@ func fetch(ctx context.Context, category, u string) (*http.Response, error) {
 
 // resolve resolves a href from against the document.
 func resolve(d *goquery.Document, href string) (*url.URL, error) {
+	base, _ := d.Find("base").Attr("href")
+	return resolveHref(d.Url, base, href)
+}
+
+// resolveHref resolves a href against a page URL and its base href, if any.
+func resolveHref(u *url.URL, base, href string) (*url.URL, error) {
 	var err error
-	u := d.Url
-	if base, _ := d.Find("base").Attr("href"); base != "" {
+	if base != "" {
 		if u, err = u.Parse(base); err != nil {
 			return nil, fmt.Errorf("parse base href %q: %w", base, err)
 		}
@@ -662,22 +630,43 @@ func scrapePagerNext(doc *goquery.Document, s *goquery.Selection) (*url.URL, err
 	return resolve(doc, href)
 }
 
-// scrapePlaceListings iterates over the place listings table, returning the URL
-// of the next page, if any.
-func scrapePlaceListings(doc *goquery.Document, s *goquery.Selection, fn func(u *url.URL, name, address string) error) error {
-	view, err := findOne(s, `.view-place-listing-search`, "place listing view")
+// listingPage contains the extracted raw content of a place listing page.
+type listingPage struct {
+	Next  *url.URL // nil on the last page
+	Items []listingPageItem
+}
+
+// listingPageItem is a row of the place listing.
+type listingPageItem struct {
+	URL     *url.URL
+	Name    string
+	Address string
+}
+
+// extractListingPage extracts the rows and the next page of the place listing.
+func extractListingPage(doc *goquery.Document) (page listingPage, err error) {
+	content, err := scrapeMainContentBlock(doc)
 	if err != nil {
-		return err
+		return page, err
+	}
+
+	if page.Next, err = scrapePagerNext(doc, content); err != nil {
+		return page, err
+	}
+
+	view, err := findOne(content, `.view-place-listing-search`, "place listing view")
+	if err != nil {
+		return page, err
 	}
 
 	table, err := findOne(view, `table`, "place listing result table")
 	if err != nil {
-		return err
+		return page, err
 	}
 
 	rows := table.Find(`tbody > tr`)
 	if rows.Length() == 0 {
-		return fmt.Errorf("no rows found")
+		return page, fmt.Errorf("no rows found")
 	}
 
 	for i, row := range rows.EachIter() {
@@ -707,18 +696,17 @@ func scrapePlaceListings(doc *goquery.Document, s *goquery.Selection, fn func(u 
 				return err
 			}
 
-			title := normalizeText(rowTitle.Text(), false, false)
-			address := normalizeText(rowAddress.Text(), true, false)
-
-			if err := fn(u, title, address); err != nil {
-				return fmt.Errorf("process %q: %w", title, err)
-			}
+			page.Items = append(page.Items, listingPageItem{
+				URL:     u,
+				Name:    rowTitle.Text(),
+				Address: rowAddress.Text(),
+			})
 			return nil
 		}(); x != nil {
-			return fmt.Errorf("row %d: %w", i+1, x)
+			return page, fmt.Errorf("row %d: %w", i+1, x)
 		}
 	}
-	return nil
+	return page, nil
 }
 
 // scrapeCollapseSections iterates over collapse section widgets contained
@@ -807,57 +795,181 @@ func scrapeNodeField(s *goquery.Selection, name, typ string, array, optional boo
 	return items, nil
 }
 
-// scrapeScheduleGroup scrapes a schedule group collapse section, returning nil
-// on failure, and returning a slice of warnings/errors from parsing the
-// schedule.
-func scrapeScheduleGroup(doc *goquery.Document, facilityName, label string, content *goquery.Selection) (msg *schema.ScheduleGroup, xerrs []string) {
-	var group schema.ScheduleGroup_builder
-	group.Label = label
-	group.XTitle = extractScheduleGroupTitle(label)
+// facilityPage contains the extracted raw content of a facility page.
+type facilityPage struct {
+	URL               *url.URL
+	BaseHref          string // href of the base element, if any
+	Description       string
+	NotificationsHTML string
+	SpecialHoursHTML  string
+	Sections          []facilityPageSection
+	Errors            []string
+}
 
-	var scheduleChangesParts []string
-	for _, scheduleChangeH := range content.Find("h1,h2,h3,h4,h5,h6").FilterFunction(func(i int, s *goquery.Selection) bool {
-		return strings.HasPrefix(strings.TrimSpace(strings.ToLower(s.Text())), "schedule change")
-	}).EachIter() {
-		if sel := scheduleChangeH.Parent(); sel.Is(".text-formatted.field.field--name-field-body.field--type-text-long.field--label-hidden.field__item") && sel.Children().First().IsSelection(scheduleChangeH) {
-			scheduleChangeH.Remove()
-			if raw, err := sel.Html(); err == nil {
-				scheduleChangesParts = append(scheduleChangesParts, strings.TrimSpace(raw))
-			} else {
-				xerrs = append(xerrs, fmt.Sprintf("parse schedule changes for schedule group %q: %v", label, err))
-			}
-		} else {
-			slog.Warn("schedule changes is not a field, falling back to extracting the next ul element")
-			if sel := scheduleChangeH.Next(); sel.Is("ul") {
+// facilityPageSection is the content of a collapse section which appears to be
+// a schedule group.
+type facilityPageSection struct {
+	Label       string
+	ChangesHTML string               // contents of the "schedule changes" blocks
+	Buttons     []facilityPageButton // all buttons
+	Lead        []string             // paragraphs before the first table
+	Tables      []facilityPageScheduleTable
+	Errors      []string
+}
+
+type facilityPageButton struct {
+	Label string // without icons and accessibility text
+	Href  string
+}
+
+// facilityPageScheduleTable is the text of a table, with [splitTimesSeqLineSep]
+// at block element boundaries (see [nodeText]).
+type facilityPageScheduleTable struct {
+	Caption string     // caption element, if any
+	Before  string     // paragraph directly before the table, if any (fallback for caption, first seen 2026-08-21)
+	Rows    [][]string // [row][cell]content
+}
+
+// extractFacilityPage extracts the content of a facility page. If err is
+// non-nil, a partial page is still returned.
+func extractFacilityPage(doc *goquery.Document) (page facilityPage, err error) {
+	page.URL = doc.Url
+	page.BaseHref, _ = doc.Find("base").Attr("href")
+
+	content, err := scrapeMainContentBlock(doc)
+	if err != nil {
+		return page, err
+	}
+
+	node, err := findOne(content, `.node.node--type-place`, "place node")
+	if err != nil {
+		return page, err
+	}
+
+	if field, err := scrapeNodeField(node, "description", "text-long", false, true); err != nil {
+		page.Errors = append(page.Errors, fmt.Sprintf("extract facility description: %v", err))
+	} else {
+		page.Description = field.Text()
+	}
+
+	if field, err := scrapeNodeField(node, "notification-details", "text-long", false, true); err != nil {
+		page.Errors = append(page.Errors, fmt.Sprintf("extract facility notifications: %v", err))
+	} else if raw, err := field.Html(); err != nil {
+		page.Errors = append(page.Errors, fmt.Sprintf("extract facility notifications: %v", err))
+	} else {
+		page.NotificationsHTML = raw
+	}
+
+	if field, err := scrapeNodeField(node, "hours-details", "text-long", false, true); err != nil {
+		page.Errors = append(page.Errors, fmt.Sprintf("extract facility notifications: %v", err))
+	} else if raw, err := field.Html(); err != nil {
+		page.Errors = append(page.Errors, fmt.Sprintf("extract facility notifications: %v", err))
+	} else {
+		page.SpecialHoursHTML = raw
+	}
+
+	err = scrapeCollapseSections(node, func(label string, content *goquery.Selection) error {
+		// we need to determine this here (rather than during parsing) since
+		// other sections look completely different
+		if !strings.Contains(label, "drop-in") && !strings.Contains(label, "schedule") && content.Find(`a[href*="reservation.frontdesksuite"],p:contains("schedules listed in the charts below"),th:contains("Monday")`).Length() == 0 {
+			return nil // probably not a schedule group
+		}
+		section := facilityPageSection{Label: label}
+
+		var changes []string
+		for _, scheduleChangeH := range content.Find("h1,h2,h3,h4,h5,h6").FilterFunction(func(i int, s *goquery.Selection) bool {
+			return strings.HasPrefix(strings.TrimSpace(strings.ToLower(s.Text())), "schedule change")
+		}).EachIter() {
+			if sel := scheduleChangeH.Parent(); sel.Is(".text-formatted.field.field--name-field-body.field--type-text-long.field--label-hidden.field__item") && sel.Children().First().IsSelection(scheduleChangeH) {
+				scheduleChangeH.Remove()
 				if raw, err := sel.Html(); err == nil {
-					scheduleChangesParts = append(scheduleChangesParts, "<ul>"+raw+"</ul>")
+					changes = append(changes, strings.TrimSpace(raw))
 				} else {
-					xerrs = append(xerrs, fmt.Sprintf("parse schedule changes for schedule group %q: %v", label, err))
+					section.Errors = append(section.Errors, fmt.Sprintf("parse schedule changes for schedule group %q: %v", label, err))
 				}
 			} else {
-				xerrs = append(xerrs, fmt.Sprintf("parse schedule changes for schedule group %q: header is not followed by a list", label))
+				slog.Warn("schedule changes is not a field, falling back to extracting the next ul element")
+				if sel := scheduleChangeH.Next(); sel.Is("ul") {
+					if raw, err := sel.Html(); err == nil {
+						changes = append(changes, "<ul>"+raw+"</ul>")
+					} else {
+						section.Errors = append(section.Errors, fmt.Sprintf("parse schedule changes for schedule group %q: %v", label, err))
+					}
+				} else {
+					section.Errors = append(section.Errors, fmt.Sprintf("parse schedule changes for schedule group %q: header is not followed by a list", label))
+				}
 			}
 		}
-	}
-	group.ScheduleChangesHtml = strings.Join(scheduleChangesParts, "\n")
+		section.ChangesHTML = strings.Join(changes, "\n")
 
-	for _, btn := range content.Find(".btn").EachIter() {
-		tmp := btn.Clone()
-		tmp.Find(".fas").Remove()             // font-awesome icons
-		tmp.Find(".visually-hidden").Remove() // accessibility text
-		label := normalizeText(tmp.Text(), false, false)
+		for _, btn := range content.Find(".btn").EachIter() {
+			tmp := btn.Clone()
+			tmp.Find(".fas").Remove()             // font-awesome icons
+			tmp.Find(".visually-hidden").Remove() // accessibility text
+			section.Buttons = append(section.Buttons, facilityPageButton{
+				Label: tmp.Text(),
+				Href:  btn.AttrOr("href", ""),
+			})
+		}
+
+		for _, el := range content.Find("p,table").EachIter() {
+			if el.Is("table") {
+				break
+			}
+			section.Lead = append(section.Lead, el.Text())
+		}
+
+		for _, table := range content.Find("table").EachIter() {
+			section.Tables = append(section.Tables, extractScheduleTable(table))
+		}
+
+		page.Sections = append(page.Sections, section)
+		return nil
+	})
+	return page, err
+}
+
+// extractScheduleTable extracts the text of a schedule table.
+func extractScheduleTable(el *goquery.Selection) (table facilityPageScheduleTable) {
+	table.Caption = nodeText(el.Find("caption").First(), splitTimesSeqLineSep)
+	if prev := el.Prev(); prev.Is("p") {
+		table.Before = nodeText(prev, splitTimesSeqLineSep)
+	}
+	for _, row := range el.Find("tr").EachIter() {
+		var cells []string
+		for _, cell := range row.Find("th,td").EachIter() {
+			cells = append(cells, nodeText(cell, splitTimesSeqLineSep))
+		}
+		table.Rows = append(table.Rows, cells)
+	}
+	return table
+}
+
+// parseScheduleGroup parses a schedule group.
+func parseScheduleGroup(page facilityPage, facilityName string, section facilityPageSection) (msg *schema.ScheduleGroup, xerrs []string) {
+	xerrs = append(xerrs, section.Errors...)
+
+	var group schema.ScheduleGroup_builder
+	group.Label = section.Label
+	group.XTitle = extractScheduleGroupTitle(section.Label)
+	group.ScheduleChangesHtml = section.ChangesHTML
+
+	// reservation links are the buttons labelled as such, or linking to the
+	// reservation system
+	for _, btn := range section.Buttons {
+		label := normalizeText(btn.Label, false, false)
 
 		switch {
 		case strings.Contains(strings.ToLower(label), "reserve a spot"):
-		case strings.Contains(strings.ToLower(btn.AttrOr("href", "")), "reservation.frontdesksuite.ca"):
+		case strings.Contains(strings.ToLower(btn.Href), "reservation.frontdesksuite.ca"):
 		default:
 			continue
 		}
 
 		var burl string
-		if href := btn.AttrOr("href", ""); href == "" {
+		if btn.Href == "" {
 			xerrs = append(xerrs, fmt.Sprintf("parse reservation button for schedule group %q: href is empty", group.Label))
-		} else if u, err := resolve(doc, href); err != nil {
+		} else if u, err := resolveHref(page.URL, page.BaseHref, btn.Href); err != nil {
 			xerrs = append(xerrs, fmt.Sprintf("parse reservation button for schedule group %q: failed to parse href: %v", group.Label, err))
 		} else {
 			burl = u.String()
@@ -869,22 +981,15 @@ func scrapeScheduleGroup(doc *goquery.Document, facilityName, label string, cont
 		group.ReservationLinks = append(group.ReservationLinks, link.Build())
 	}
 
-	for _, el := range content.Find("p,table").EachIter() {
-		if el.Is("table") {
-			// got the first schedule table, don't continue
-			// looking for reservations not required text (if
-			// it's there, we can't really trust it since it's
-			// between two schedules, so it's ambiguous)
-			break
-		}
-		if req, ok := parseReservationRequirement(el.Text()); ok {
+	// reservations not required text is only trusted before the first
+	// schedule (between two schedules, it's ambiguous)
+	for _, p := range section.Lead {
+		if req, ok := parseReservationRequirement(p); ok {
 			if req {
-				if len(group.ReservationLinks) == 0 {
-					// only if we have schedules (TODO: refactor this check to not duplicate code)
-					if content.Find("table").Length() != 0 {
-						slog.Warn("unexpected top-level reservation required text without reservation links")
-						xerrs = append(xerrs, "unexpected top-level reservation required text without reservation links")
-					}
+				// only if we have schedules
+				if len(group.ReservationLinks) == 0 && len(section.Tables) != 0 {
+					slog.Warn("unexpected top-level reservation required text without reservation links")
+					xerrs = append(xerrs, "unexpected top-level reservation required text without reservation links")
 				}
 				continue
 			}
@@ -895,8 +1000,8 @@ func scrapeScheduleGroup(doc *goquery.Document, facilityName, label string, cont
 		}
 	}
 
-	for _, table := range content.Find("table").EachIter() {
-		schedule, xerrs1 := scrapeSchedule(table, facilityName)
+	for _, table := range section.Tables {
+		schedule, xerrs1 := parseSchedule(table, facilityName)
 		if schedule != nil {
 			group.Schedules = append(group.Schedules, schedule)
 		}
@@ -919,16 +1024,15 @@ var monthNameRe = regexp.MustCompile(`(?i)\b(january|february|march|april|may|ju
 // those too. This was confirmed to be a mistake on 2026-08-26, but I'm keeping
 // the edge case handling here since it's simple and unlikely to result in false
 // positives (and I don't trust the city staff not to do it again).
-func scheduleCaption(table *goquery.Selection, facilityName string) string {
-	if caption := normalizeText(nodeText(table.Find("caption").First(), ' '), false, false); caption != "" {
+func scheduleCaption(table facilityPageScheduleTable, facilityName string) string {
+	if caption := normalizeText(oneLine(table.Caption), false, false); caption != "" {
 		return caption
 	}
 	slog.Warn("missing or empty table <caption> element", "facility", facilityName)
-	prev := table.Prev()
-	if !prev.Is("p") {
+	caption := normalizeText(oneLine(table.Before), false, false)
+	if caption == "" {
 		return ""
 	}
-	caption := normalizeText(nodeText(prev, ' '), false, false)
 	if monthNameRe.MatchString(caption) {
 		slog.Warn("using previous <p> as caption since it has a month")
 		return caption
@@ -940,15 +1044,21 @@ func scheduleCaption(table *goquery.Selection, facilityName string) string {
 	return ""
 }
 
+// oneLine replaces the line separators in the text of a
+// [facilityPageScheduleTable] with spaces.
+func oneLine(s string) string {
+	return strings.ReplaceAll(s, string(splitTimesSeqLineSep), " ")
+}
+
 var playFreeRe = regexp.MustCompile(`(?i)\*?\(?\s*Play\s+Free\s*\)?`)
 
 // note: add more using "|" (explicitly listed to avoid dropping meaningful ones accidentally)
 // note: only used for times, and is preserved in thw raw text for the dataset
 var timeAnnotationRe = regexp.MustCompile(`(?i)\*?\(?\s*(?:no\s+instructor)\s*\)?`)
 
-// scrapeSchedule scrapes a schedule table, returning nil on failure, and
+// parseSchedule parses a schedule table, returning nil on failure, and
 // returning a slice of warnings/errors from parsing the schedule.
-func scrapeSchedule(table *goquery.Selection, facilityName string) (msg *schema.Schedule, xerrs []string) {
+func parseSchedule(table facilityPageScheduleTable, facilityName string) (msg *schema.Schedule, xerrs []string) {
 	var schedule schema.Schedule_builder
 	schedule.Caption = scheduleCaption(table, facilityName)
 
@@ -982,113 +1092,119 @@ func scrapeSchedule(table *goquery.Selection, facilityName string) (msg *schema.
 	name = strings.TrimLeft(name, " -")
 	schedule.XName = strings.TrimLeft(name, " -")
 
-	// TODO: refactor
-	for _, row := range table.Find("tr").EachIter() {
-		cells := row.Find("th,td")
-		if schedule.Days == nil {
-			for i, cell := range cells.EachIter() {
-				if i != 0 {
-					schedule.Days = append(schedule.Days, strings.Join(strings.Fields(nodeText(cell, ' ')), " "))
+	// header is first row with more than one cell
+	header := slices.IndexFunc(table.Rows, func(cells []string) bool {
+		return len(cells) > 1
+	})
+	if header == -1 {
+		xerrs = append(xerrs, fmt.Sprintf("failed to parse schedule %q: invalid table layout", schedule.Caption))
+		return nil, xerrs
+	}
+
+	// header row (ignored, then one column per day)
+	var wkdays []time.Weekday
+	for _, cell := range table.Rows[header][1:] {
+		hdr := strings.Join(strings.Fields(oneLine(cell)), " ")
+		schedule.Days = append(schedule.Days, hdr)
+
+		v, ok := parseLooseDate(hdr)
+		if !ok {
+			if y := strings.TrimSpace(playFreeRe.ReplaceAllString(hdr, "")); y != hdr {
+				v, ok = parseLooseDate(y)
+			}
+		}
+		if !ok {
+			v = 0
+			xerrs = append(xerrs, fmt.Sprintf("warning: failed to parse date from header %q", hdr))
+		}
+		schedule.XDaydates = append(schedule.XDaydates, int32(v))
+
+		wkday := time.Weekday(-1)
+		for wd := range 7 {
+			if strings.Contains(strings.ToLower(hdr), strings.ToLower(time.Weekday(wd).String())[:3]) {
+				if wkday == -1 {
+					wkday = time.Weekday(wd)
+				} else {
+					slog.Warn("multiple weekday matches for header, ignoring", "schedule", schedule.Caption, "header", hdr)
+					wkday = -1 // multiple matches
+					break
 				}
 			}
-			schedule.XDaydates = make([]int32, len(schedule.Days))
-			for i, x := range schedule.Days {
-				v, ok := parseLooseDate(x)
+		}
+		wkdays = append(wkdays, wkday)
+	}
+
+	// activity rows (label, then times for each day)
+	for _, cells := range table.Rows[header+1:] {
+		if len(cells) != len(schedule.Days)+1 {
+			xerrs = append(xerrs, fmt.Sprintf("failed to parse schedule %q: row size mismatch", schedule.Caption))
+			return nil, xerrs
+		}
+
+		var activity schema.Schedule_Activity_builder
+		activity.Label = normalizeText(oneLine(cells[0]), false, false)
+		activity.XName = cleanActivityName(oneLine(cells[0]))
+		if _, resv, ok := cutReservationRequirement(activity.Label); ok {
+			activity.XResv = new(resv)
+		}
+
+		for i, timesStr := range cells[1:] {
+			wkday := wkdays[i]
+			if wkday == -1 {
+				xerrs = append(xerrs, fmt.Sprintf("warning: failed to parse weekday from header %q", schedule.Days[i]))
+			}
+
+			timesStr = playFreeRe.ReplaceAllString(timesStr, "")
+			if strings.Trim(strings.ToLower(strings.TrimSpace(oneLine(timesStr))), ".") == "closed" {
+				timesStr = ""
+			}
+
+			times := []*schema.TimeRange{}
+			for t := range splitTimesSeq(timesStr) {
+				if strings.Map(func(r rune) rune {
+					if unicode.IsSpace(r) {
+						return -1
+					}
+					return r
+				}, normalizeText(t, false, true)) == "n/a" {
+					continue
+				}
+				var trange schema.TimeRange_builder
+				trange.Label = strings.TrimSpace(normalizeText(t, false, false))
+				if wkday != -1 {
+					trange.XWkday = new(schema.Weekday(wkday))
+				}
+				r, ok := parseClockRange(t)
 				if !ok {
-					if y := strings.TrimSpace(playFreeRe.ReplaceAllString(x, "")); y != x {
-						v, ok = parseLooseDate(y)
+					if u := timeAnnotationRe.ReplaceAllString(t, ""); u != t {
+						if r, ok = parseClockRange(u); ok {
+							slog.Warn("note: time range annotation ignored", "raw", t, "parsed", r)
+						}
+						// note: keep the original raw text
 					}
 				}
 				if ok {
-					schedule.XDaydates[i] = int32(v)
+					trange.XStart = new(int32(r.Start))
+					trange.XEnd = new(int32(r.End))
+					if r.Start > 24*60 || r.End > 24*60 {
+						slog.Warn("note: time range goes into the next day", "raw", t, "parsed", r)
+					}
+				} else if strings.Trim(t, "\u00a0") == "" {
+					slog.Warn("failed to parse time range consisting of nbsps (probably a benign typo)", "range", t)
+					xerrs = append(xerrs, fmt.Sprintf("warning: failed to parse blank time range %q (this is probably a typo)", t))
 				} else {
-					xerrs = append(xerrs, fmt.Sprintf("warning: failed to parse date from header %q", x))
+					slog.Warn("failed to parse time range", "range", t)
+					xerrs = append(xerrs, fmt.Sprintf("warning: failed to parse time range %q", t))
 				}
+				times = append(times, trange.Build())
 			}
-		} else {
-			var activity schema.Schedule_Activity_builder
-			if cells.Length() != len(schedule.Days)+1 {
-				xerrs = append(xerrs, fmt.Sprintf("failed to parse schedule %q: row size mismatch", schedule.Caption))
-				return nil, xerrs
-			}
-			for i, cell := range cells.EachIter() {
-				if i == 0 {
-					label := nodeText(cell, ' ')
-					activity.Label = normalizeText(label, false, false)
-					activity.XName = cleanActivityName(label)
-					if _, resv, ok := cutReservationRequirement(activity.Label); ok {
-						activity.XResv = new(resv)
-					}
-				} else {
-					hdr := schedule.Days[i-1]
-					wkday := time.Weekday(-1)
-					for wd := range 7 {
-						if strings.Contains(strings.ToLower(hdr), strings.ToLower(time.Weekday(wd).String())[:3]) {
-							if wkday == -1 {
-								wkday = time.Weekday(wd)
-							} else {
-								slog.Warn("multiple weekday matches for header, ignoring", "schedule", schedule.Caption, "header", hdr)
-								wkday = -1 // multiple matches
-								break
-							}
-						}
-					}
-					if wkday == -1 {
-						xerrs = append(xerrs, fmt.Sprintf("warning: failed to parse weekday from header %q", hdr))
-					}
-					timesStr := nodeText(cell, splitTimesSeqLineSep)
-					timesStr = playFreeRe.ReplaceAllString(timesStr, "")
-					if strings.Trim(strings.ToLower(strings.TrimSpace(strings.ReplaceAll(timesStr, string(splitTimesSeqLineSep), " "))), ".") == "closed" {
-						timesStr = ""
-					}
-					times := []*schema.TimeRange{}
-					for t := range splitTimesSeq(timesStr) {
-						if strings.Map(func(r rune) rune {
-							if unicode.IsSpace(r) {
-								return -1
-							}
-							return r
-						}, normalizeText(t, false, true)) == "n/a" {
-							continue
-						}
-						var trange schema.TimeRange_builder
-						trange.Label = strings.TrimSpace(normalizeText(t, false, false))
-						if wkday != -1 {
-							trange.XWkday = new(schema.Weekday(wkday))
-						}
-						r, ok := parseClockRange(t)
-						if !ok {
-							if u := timeAnnotationRe.ReplaceAllString(t, ""); u != t {
-								if r, ok = parseClockRange(u); ok {
-									slog.Warn("note: time range annotation ignored", "raw", t, "parsed", r)
-								}
-								// note: keep the original raw text
-							}
-						}
-						if ok {
-							trange.XStart = new(int32(r.Start))
-							trange.XEnd = new(int32(r.End))
-							if r.Start > 24*60 || r.End > 24*60 {
-								slog.Warn("note: time range goes into the next day", "raw", t, "parsed", r)
-							}
-						} else if strings.Trim(t, "\u00a0") == "" {
-							slog.Warn("failed to parse time range consisting of nbsps (probably a benign typo)", "range", t)
-							xerrs = append(xerrs, fmt.Sprintf("warning: failed to parse blank time range %q (this is probably a typo)", t))
-						} else {
-							slog.Warn("failed to parse time range", "range", t)
-							xerrs = append(xerrs, fmt.Sprintf("warning: failed to parse time range %q", t))
-						}
-						times = append(times, trange.Build())
-					}
-					activity.Days = append(activity.Days, schema.Schedule_ActivityDay_builder{
-						Times: times,
-					}.Build())
-				}
-			}
-			schedule.Activities = append(schedule.Activities, activity.Build())
+			activity.Days = append(activity.Days, schema.Schedule_ActivityDay_builder{
+				Times: times,
+			}.Build())
 		}
+		schedule.Activities = append(schedule.Activities, activity.Build())
 	}
-	if len(schedule.Days) == 0 || len(schedule.Activities) == 0 {
+	if len(schedule.Activities) == 0 {
 		xerrs = append(xerrs, fmt.Sprintf("failed to parse schedule %q: invalid table layout", schedule.Caption))
 		return nil, xerrs
 	}

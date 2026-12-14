@@ -1141,7 +1141,7 @@ func TestScrapeSchedule(t *testing.T) {
 
 		caption := table.Find("caption").Text()
 
-		msg, _ := scrapeSchedule(table, facilityName)
+		msg, _ := parseSchedule(extractScheduleTable(table), facilityName)
 
 		buf, err := protojson.MarshalOptions{
 			UseProtoNames: true,
