@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ottrec/scraper/cachelink"
 	"github.com/ottrec/scraper/internal/httpcache"
 	"github.com/ottrec/scraper/internal/zyte"
 	"github.com/ottrec/scraper/schema"
@@ -55,6 +56,11 @@ var (
 	ScraperSecret  = os.Getenv("OTTCA_SCRAPER_SECRET")
 	GeocodioAPIKey = os.Getenv("GEOCODIO_APIKEY")
 	ZyteAPIKey     = os.Getenv("ZYTE_APIKEY")
+
+	// will never affect contents of dataset itself, only debug output/logs
+	// (currently used for expanding cachelinks in -export.errors)
+	ArchiveURL  = os.Getenv("OTTREC_WEBARCHIVE")           // base URL
+	ArchiveDate = os.Getenv("OTTREC_WEBARCHIVE_CACHEDATE") // cache commit date (unix seconds)
 )
 
 func defaultUserAgent() string {
@@ -310,6 +316,7 @@ func run(ctx context.Context) error {
 				continue
 			}
 
+			loc := ref{Path: place.URL.EscapedPath()}
 			page, err := extractFacilityPage(doc)
 			if err != nil {
 				if tmp, err := url.Parse(cur); err == nil && !strings.EqualFold(doc.Url.Hostname(), tmp.Hostname()) {
@@ -324,14 +331,16 @@ func run(ctx context.Context) error {
 			facility.Description = strings.Join(strings.Fields(page.Description), " ")
 			facility.NotificationsHtml = page.NotificationsHTML
 			facility.SpecialHoursHtml = page.SpecialHoursHTML
-			facility.XErrors = append(facility.XErrors, page.Errors...)
+			for _, xerr := range page.Errors {
+				facility.XErrors = append(facility.XErrors, loc.page(xerr))
+			}
 			for _, section := range page.Sections {
-				group, xerrs := parseScheduleGroup(page, facility.Name, section)
+				group, xerrs := parseScheduleGroup(loc, page, facility.Name, section)
 				facility.XErrors = append(facility.XErrors, xerrs...)
 				facility.ScheduleGroups = append(facility.ScheduleGroups, group)
 			}
 			if err != nil {
-				facility.XErrors = append(facility.XErrors, fmt.Sprintf("failed to extract facility information: %v", err))
+				facility.XErrors = append(facility.XErrors, loc.page(fmt.Sprintf("failed to extract facility information: %v", err)))
 			}
 			data.Facilities = append(data.Facilities, facility.Build())
 		}
@@ -427,10 +436,28 @@ func export(pb *schema.Data) error {
 			return fmt.Errorf("json: write: %w", err)
 		}
 	}
+	var cacheDate time.Time
+	if ArchiveURL != "" {
+		if ArchiveDate == "" {
+			slog.Warn("no cache date, will not expand cachelinks")
+		} else if sec, err := strconv.ParseInt(ArchiveDate, 10, 64); err != nil {
+			slog.Warn("failed to parse cache date, will not expand cachelinks", "error", err)
+		} else {
+			cacheDate = time.Unix(sec, 0)
+		}
+	}
 	if name := *ExportErrors; name != "" {
 		slog.Info("exporting errors", "name", name)
+		var names []string // cache file names, for cachelinks
+		if !cacheDate.IsZero() && *Cache != "" {
+			ds, _ := os.ReadDir(*Cache)
+			for _, d := range ds {
+				names = append(names, d.Name())
+			}
+		}
 		var b bytes.Buffer
 		for _, f := range pb.GetFacilities() {
+			expand := expandCacheLink(cacheDate, names, f.GetSource().GetUrl())
 			for i, err := range f.GetXErrors() {
 				if i == 0 {
 					b.WriteString("\n")
@@ -438,7 +465,7 @@ func export(pb *schema.Data) error {
 					b.WriteString("\n")
 				}
 				b.WriteString("- ")
-				b.WriteString(err)
+				b.WriteString(expand(err))
 				b.WriteString("\n")
 			}
 		}
@@ -447,6 +474,21 @@ func export(pb *schema.Data) error {
 		}
 	}
 	return nil
+}
+
+func expandCacheLink(cacheDate time.Time, names []string, pageURL string) func(msg string) string {
+	var head string
+	if u, err := url.Parse(pageURL); err == nil {
+		if idx, ok := cachelink.KeyIndex(names, httpcache.Name(CacheCategoryFacility, u)); ok {
+			head = cachelink.Head{Time: cacheDate, Page: idx}.String()
+		}
+	}
+	return func(msg string) string {
+		if rest, tail, ok := cachelink.CutSuffix(msg); ok && head != "" {
+			return rest + " " + strings.TrimSuffix(ArchiveURL, "/") + "/" + head + tail
+		}
+		return msg
+	}
 }
 
 func fetch(ctx context.Context, category, u string) (*http.Response, error) {

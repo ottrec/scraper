@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ottrec/scraper/cachelink"
 	"github.com/ottrec/scraper/schema"
 )
 
@@ -1067,4 +1068,116 @@ func TestCleanActivityName(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestCacheLink(t *testing.T) {
+	// blank Indoor Cycling for Dec 19 on the Ray Friel Recreation Complex page
+	// on 2026-12-13 23:05
+	loc := ref{
+		Path:    "/en/recreation-and-parks/facilities/place-listing/ray-friel-recreation-complex",
+		Section: 1,
+		Label:   "Drop-in schedule - Winter Break",
+		Table:   0,
+	}
+	table := facilityPageScheduleTable{
+		Caption: "Ray Friel Recreation Complex -\u00a0all drop-ins - December 19 to 25\u00a0",
+		Rows:    make([][]string, 24),
+	}
+	table.Rows[0] = []string{"\u00a0", "Saturday, December 19\u00a0", "Sunday, December 20\u00a0"}
+	table.Rows[11] = []string{"Indoor Cycling\u00a0", "\u00a0", "\u00a0"}
+	for _, tc := range []struct {
+		Got, Exp string
+	}{
+		{loc.cell("x", table, 11, 1), "x !10b1j"},
+		{loc.cell("x", table, 11, 2), "x !10b20"},
+		{loc.cell("x", table, 11, 9), withCacheLinkSuffix("x", cachelink.Tail{Level: cachelink.LevelCell, Section: 1, Row: 11, Cell: 9}, loc.Path, loc.Label, table.Caption, "Indoor Cycling", "")},
+		{loc.cell("x", table, 0, 1), withCacheLinkSuffix("x", cachelink.Tail{Level: cachelink.LevelCell, Section: 1, Cell: 1}, loc.Path, loc.Label, table.Caption, "", "Saturday December 19")},
+		{loc.row("x", table, 11), withCacheLinkSuffix("x", cachelink.Tail{Level: cachelink.LevelRow, Section: 1, Row: 11}, loc.Path, loc.Label, table.Caption, "Indoor Cycling")},
+		{loc.row("x", table, 5), withCacheLinkSuffix("x", cachelink.Tail{Level: cachelink.LevelRow, Section: 1, Row: 5}, loc.Path, loc.Label, table.Caption, "")},
+		{loc.table("x", table), withCacheLinkSuffix("x", cachelink.Tail{Level: cachelink.LevelTable, Section: 1}, loc.Path, loc.Label, table.Caption)},
+		{loc.section("x"), withCacheLinkSuffix("x", cachelink.Tail{Level: cachelink.LevelSection, Section: 1}, loc.Path, loc.Label)},
+		{loc.page("x"), withCacheLinkSuffix("x", cachelink.Tail{}, loc.Path)},
+	} {
+		if tc.Got != tc.Exp {
+			t.Errorf("expected %q, got %q", tc.Exp, tc.Got)
+		}
+	}
+	if s := loc.page("x"); len(s) != len("x !0") {
+		t.Errorf("expected one character after the \"!\" for a page, got %q", s)
+	}
+}
+
+func TestParseScheduleGroupSuffix(t *testing.T) {
+	const (
+		path    = "/en/recreation-and-parks/facilities/place-listing/test-thingy"
+		label   = "Drop-in schedule - swim and aquafit"
+		caption = "Test Thingy -\u00a0swim and aquafit - December"
+	)
+	section := facilityPageSection{
+		Index:   3,
+		Label:   label,
+		Buttons: []facilityPageButton{{Label: "Reserve a spot"}},
+		Tables: []facilityPageScheduleTable{{
+			Caption: "Test Thingy - skating",
+			Rows: [][]string{
+				{"", "Monday"},
+				{"Public skating", "9 - 10 am", "1 - 2 pm"},
+			},
+		}, {
+			Caption: caption,
+			Rows: [][]string{
+				{"\u00a0", "Monday", "Someday\x1e*Play Free"},
+				{"Lane swim", "9 - 10 am", "n/a"},
+				{"Aquafit\u00a0(50+)", "9 am", "n/a"},
+			},
+		}},
+		Errors: []string{"parse schedule changes for schedule group \"" + label + "\": header is not followed by a list"},
+	}
+	weekday := withCacheLinkSuffix(
+		`group "Drop-in schedule - swim and aquafit": warning: failed to parse weekday from header "Someday *Play Free"`,
+		cachelink.Tail{Level: cachelink.LevelCell, Section: 3, Table: 1, Row: 0, Cell: 2},
+		path, label, caption, "\u00a0", "Someday\x1e*Play Free",
+	)
+	exp := []string{
+		withCacheLinkSuffix(
+			`parse schedule changes for schedule group "Drop-in schedule - swim and aquafit": header is not followed by a list`,
+			cachelink.Tail{Level: cachelink.LevelSection, Section: 3},
+			path, label,
+		),
+		withCacheLinkSuffix(
+			`parse reservation button for schedule group "Drop-in schedule - swim and aquafit": href is empty`,
+			cachelink.Tail{Level: cachelink.LevelSection, Section: 3},
+			path, label,
+		),
+		withCacheLinkSuffix(
+			`group "Drop-in schedule - swim and aquafit": failed to parse schedule "Test Thingy - skating": row size mismatch`,
+			cachelink.Tail{Level: cachelink.LevelRow, Section: 3, Table: 0, Row: 1},
+			path, label, "Test Thingy - skating", "Public skating",
+		),
+		withCacheLinkSuffix(
+			`group "Drop-in schedule - swim and aquafit": schedule "Test Thingy - swim and aquafit - December": failed to parse date range "December"`,
+			cachelink.Tail{Level: cachelink.LevelTable, Section: 3, Table: 1},
+			path, label, caption,
+		),
+		withCacheLinkSuffix(
+			`group "Drop-in schedule - swim and aquafit": warning: failed to parse date from header "Someday *Play Free"`,
+			cachelink.Tail{Level: cachelink.LevelCell, Section: 3, Table: 1, Row: 0, Cell: 2},
+			path, label, caption, "\u00a0", "Someday\x1e*Play Free",
+		),
+		weekday,
+		withCacheLinkSuffix(
+			`group "Drop-in schedule - swim and aquafit": warning: failed to parse time range "9 am"`,
+			cachelink.Tail{Level: cachelink.LevelCell, Section: 3, Table: 1, Row: 2, Cell: 1},
+			path, label, caption, "Aquafit\u00a0(50+)", "Monday",
+		),
+		weekday,
+	}
+	_, got := parseScheduleGroup(ref{Path: path}, facilityPage{}, "Test Thingy", section)
+	if !slices.Equal(got, exp) {
+		t.Errorf("expected:\n\t%s\ngot:\n\t%s", strings.Join(exp, "\n\t"), strings.Join(got, "\n\t"))
+	}
+}
+
+func withCacheLinkSuffix(msg string, tail cachelink.Tail, fields ...string) string {
+	return cachelink.AppendSuffix(msg, tail, cachelink.Content(fields...))
 }

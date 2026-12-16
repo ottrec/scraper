@@ -63,8 +63,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	var cacheName, cacheSuffix string
 	if t.Path != "" {
-		s := sha1.Sum([]byte(req.URL.String()))
-		cacheSuffix = "-" + hex.EncodeToString(s[:])
+		cacheSuffix = nameSuffix(req.URL)
 		cacheName = filepath.Join(t.Path, contextCategory(req.Context())+cacheSuffix)
 	}
 
@@ -145,6 +144,17 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	return resp, nil
+}
+
+// Name returns the file name of the cached response for u in a category.
+func Name(category string, u *url.URL) string {
+	return category + nameSuffix(u)
+}
+
+// nameSuffix returns the part of the file name after the category.
+func nameSuffix(u *url.URL) string {
+	s := sha1.Sum([]byte(u.String()))
+	return "-" + hex.EncodeToString(s[:])
 }
 
 // Purge purges the specified categories from the cache.

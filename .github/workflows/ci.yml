@@ -163,6 +163,9 @@ jobs:
           go-version-file: go.mod
 
       - run: git -C cache worktree add ../data v1
+      - run: echo "date=$(git -C cache log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+        id: cache
+
       - run: rm -fv data/data.*
       - run: go run ./scraper -cache cache -geocodio -scrape -export.pretty
           -export.proto data/data.proto
@@ -170,6 +173,9 @@ jobs:
           -export.textpb data/data.textpb
           -export.json data/data.json
           -export.errors errors.txt
+        env:
+          OTTREC_WEBARCHIVE: ${{ vars.OTTREC_WEBARCHIVE }}
+          OTTREC_WEBARCHIVE_CACHEDATE: ${{ steps.cache.outputs.date }}
 
       - run: git -C data add .
       - uses: actions/github-script@v9

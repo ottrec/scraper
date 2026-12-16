@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/ottrec/scraper/cachelink"
 	"github.com/ottrec/scraper/schema"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
@@ -20,8 +21,14 @@ import (
 )
 
 // parseScheduleGroup parses a schedule group.
-func parseScheduleGroup(page facilityPage, facilityName string, section facilityPageSection) (msg *schema.ScheduleGroup, xerrs []string) {
-	xerrs = append(xerrs, section.Errors...)
+func parseScheduleGroup(loc ref, page facilityPage, facilityName string, section facilityPageSection) (msg *schema.ScheduleGroup, xerrs []string) {
+	if loc != (ref{Path: loc.Path}) {
+		panic("wtf")
+	}
+	loc.Section, loc.Label = section.Index, section.Label
+	for _, xerr := range section.Errors {
+		xerrs = append(xerrs, loc.section(xerr))
+	}
 
 	var group schema.ScheduleGroup_builder
 	group.Label = section.Label
@@ -42,9 +49,9 @@ func parseScheduleGroup(page facilityPage, facilityName string, section facility
 
 		var burl string
 		if btn.Href == "" {
-			xerrs = append(xerrs, fmt.Sprintf("parse reservation button for schedule group %q: href is empty", group.Label))
+			xerrs = append(xerrs, loc.section(fmt.Sprintf("parse reservation button for schedule group %q: href is empty", group.Label)))
 		} else if u, err := resolveHref(page.URL, page.BaseHref, btn.Href); err != nil {
-			xerrs = append(xerrs, fmt.Sprintf("parse reservation button for schedule group %q: failed to parse href: %v", group.Label, err))
+			xerrs = append(xerrs, loc.section(fmt.Sprintf("parse reservation button for schedule group %q: failed to parse href: %v", group.Label, err)))
 		} else {
 			burl = u.String()
 		}
@@ -63,7 +70,7 @@ func parseScheduleGroup(page facilityPage, facilityName string, section facility
 				// only if we have schedules
 				if len(group.ReservationLinks) == 0 && len(section.Tables) != 0 {
 					slog.Warn("unexpected top-level reservation required text without reservation links")
-					xerrs = append(xerrs, "unexpected top-level reservation required text without reservation links")
+					xerrs = append(xerrs, loc.section("unexpected top-level reservation required text without reservation links"))
 				}
 				continue
 			}
@@ -74,8 +81,9 @@ func parseScheduleGroup(page facilityPage, facilityName string, section facility
 		}
 	}
 
-	for _, table := range section.Tables {
-		schedule, xerrs1 := parseSchedule(table, facilityName)
+	for i, table := range section.Tables {
+		loc.Table = i
+		schedule, xerrs1 := parseSchedule(loc, table, facilityName)
 		if schedule != nil {
 			group.Schedules = append(group.Schedules, schedule)
 		}
@@ -132,7 +140,7 @@ var timeAnnotationRe = regexp.MustCompile(`(?i)\*?\(?\s*(?:no\s+instructor)\s*\)
 
 // parseSchedule parses a schedule table, returning nil on failure, and
 // returning a slice of warnings/errors from parsing the schedule.
-func parseSchedule(table facilityPageScheduleTable, facilityName string) (msg *schema.Schedule, xerrs []string) {
+func parseSchedule(loc ref, table facilityPageScheduleTable, facilityName string) (msg *schema.Schedule, xerrs []string) {
 	var schedule schema.Schedule_builder
 	schedule.Caption = scheduleCaption(table, facilityName)
 
@@ -144,10 +152,10 @@ func parseSchedule(table facilityPageScheduleTable, facilityName string) (msg *s
 			schedule.XFrom = new(int32(r.From))
 			schedule.XTo = new(int32(r.To))
 		} else {
-			xerrs = append(xerrs, fmt.Sprintf("schedule %q: failed to parse date range %q", schedule.Caption, date))
+			xerrs = append(xerrs, loc.table(fmt.Sprintf("schedule %q: failed to parse date range %q", schedule.Caption, date), table))
 		}
 	} else if monthNameRe.MatchString(schedule.Caption) {
-		xerrs = append(xerrs, fmt.Sprintf("schedule %q: caption has a month name, but no date range was found", schedule.Caption))
+		xerrs = append(xerrs, loc.table(fmt.Sprintf("schedule %q: caption has a month name, but no date range was found", schedule.Caption), table))
 	}
 	// " schedule" suffix
 	name = strings.TrimSpace(strings.TrimSuffix(strings.ToLower(name), " schedule"))
@@ -171,13 +179,13 @@ func parseSchedule(table facilityPageScheduleTable, facilityName string) (msg *s
 		return len(cells) > 1
 	})
 	if header == -1 {
-		xerrs = append(xerrs, fmt.Sprintf("failed to parse schedule %q: invalid table layout", schedule.Caption))
+		xerrs = append(xerrs, loc.table(fmt.Sprintf("failed to parse schedule %q: invalid table layout", schedule.Caption), table))
 		return nil, xerrs
 	}
 
 	// header row (ignored, then one column per day)
 	var wkdays []time.Weekday
-	for _, cell := range table.Rows[header][1:] {
+	for i, cell := range table.Rows[header][1:] {
 		hdr := strings.Join(strings.Fields(oneLine(cell)), " ")
 		schedule.Days = append(schedule.Days, hdr)
 
@@ -189,7 +197,7 @@ func parseSchedule(table facilityPageScheduleTable, facilityName string) (msg *s
 		}
 		if !ok {
 			v = 0
-			xerrs = append(xerrs, fmt.Sprintf("warning: failed to parse date from header %q", hdr))
+			xerrs = append(xerrs, loc.cell(fmt.Sprintf("warning: failed to parse date from header %q", hdr), table, header, 1+i))
 		}
 		schedule.XDaydates = append(schedule.XDaydates, int32(v))
 
@@ -209,9 +217,10 @@ func parseSchedule(table facilityPageScheduleTable, facilityName string) (msg *s
 	}
 
 	// activity rows (label, then times for each day)
-	for _, cells := range table.Rows[header+1:] {
+	for row, cells := range table.Rows[header+1:] {
+		row += header + 1 // index in table.Rows
 		if len(cells) != len(schedule.Days)+1 {
-			xerrs = append(xerrs, fmt.Sprintf("failed to parse schedule %q: row size mismatch", schedule.Caption))
+			xerrs = append(xerrs, loc.row(fmt.Sprintf("failed to parse schedule %q: row size mismatch", schedule.Caption), table, row))
 			return nil, xerrs
 		}
 
@@ -225,7 +234,7 @@ func parseSchedule(table facilityPageScheduleTable, facilityName string) (msg *s
 		for i, timesStr := range cells[1:] {
 			wkday := wkdays[i]
 			if wkday == -1 {
-				xerrs = append(xerrs, fmt.Sprintf("warning: failed to parse weekday from header %q", schedule.Days[i]))
+				xerrs = append(xerrs, loc.cell(fmt.Sprintf("warning: failed to parse weekday from header %q", schedule.Days[i]), table, header, 1+i))
 			}
 
 			timesStr = playFreeRe.ReplaceAllString(timesStr, "")
@@ -265,10 +274,10 @@ func parseSchedule(table facilityPageScheduleTable, facilityName string) (msg *s
 					}
 				} else if strings.Trim(t, "\u00a0") == "" {
 					slog.Warn("failed to parse time range consisting of nbsps (probably a benign typo)", "range", t)
-					xerrs = append(xerrs, fmt.Sprintf("warning: failed to parse blank time range %q (this is probably a typo)", t))
+					xerrs = append(xerrs, loc.cell(fmt.Sprintf("warning: failed to parse blank time range %q (this is probably a typo)", t), table, row, 1+i))
 				} else {
 					slog.Warn("failed to parse time range", "range", t)
-					xerrs = append(xerrs, fmt.Sprintf("warning: failed to parse time range %q", t))
+					xerrs = append(xerrs, loc.cell(fmt.Sprintf("warning: failed to parse time range %q", t), table, row, 1+i))
 				}
 				times = append(times, trange.Build())
 			}
@@ -279,7 +288,7 @@ func parseSchedule(table facilityPageScheduleTable, facilityName string) (msg *s
 		schedule.Activities = append(schedule.Activities, activity.Build())
 	}
 	if len(schedule.Activities) == 0 {
-		xerrs = append(xerrs, fmt.Sprintf("failed to parse schedule %q: invalid table layout", schedule.Caption))
+		xerrs = append(xerrs, loc.table(fmt.Sprintf("failed to parse schedule %q: invalid table layout", schedule.Caption), table))
 		return nil, xerrs
 	}
 	return schedule.Build(), xerrs
@@ -999,4 +1008,50 @@ func stringsCutFirst(s string, sep ...string) (before, after string, ok bool) {
 		return s[:si], s[si+sn:], true
 	}
 	return s, "", false
+}
+
+// ref creates permalinks for error suffixes.
+type ref struct {
+	Path    string // escaped path of the page URL
+	Section int    // facilityPageSection.Index
+	Label   string // facilityPageSection.Label
+	Table   int    // index in facilityPageSection.Tables
+}
+
+func (l ref) page(msg string) string {
+	return l.suffix(msg, cachelink.LevelPage, facilityPageScheduleTable{}, 0, 0)
+}
+
+func (l ref) section(msg string) string {
+	return l.suffix(msg, cachelink.LevelSection, facilityPageScheduleTable{}, 0, 0)
+}
+
+func (l ref) table(msg string, t facilityPageScheduleTable) string {
+	return l.suffix(msg, cachelink.LevelTable, t, 0, 0)
+}
+
+func (l ref) row(msg string, t facilityPageScheduleTable, row int) string {
+	return l.suffix(msg, cachelink.LevelRow, t, row, 0)
+}
+
+func (l ref) cell(msg string, t facilityPageScheduleTable, row, cell int) string {
+	return l.suffix(msg, cachelink.LevelCell, t, row, cell)
+}
+
+func (l ref) suffix(msg string, level int, t facilityPageScheduleTable, row, cell int) string {
+	text := func(r, c int) string {
+		if r < len(t.Rows) && c < len(t.Rows[r]) {
+			return t.Rows[r][c]
+		}
+		return ""
+	}
+	// one content field per level
+	fields := []string{l.Path, l.Label, t.Caption, text(row, 0), text(0, cell)}
+	return cachelink.AppendSuffix(msg, cachelink.Tail{
+		Level:   level,
+		Section: l.Section,
+		Table:   l.Table,
+		Row:     row,
+		Cell:    cell,
+	}, cachelink.Content(fields[:level+1]...))
 }

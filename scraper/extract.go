@@ -186,8 +186,8 @@ func extractListingPage(doc *goquery.Document) (page listingPage, err error) {
 }
 
 // scrapeCollapseSections iterates over collapse section widgets contained
-// within s.
-func scrapeCollapseSections(s *goquery.Selection, fn func(title string, content *goquery.Selection) error) error {
+// within s. The index is 1-based.
+func scrapeCollapseSections(s *goquery.Selection, fn func(index int, title string, content *goquery.Selection) error) error {
 	buttons := s.Find(`[role="button"][data-toggle="collapse"][data-target]`)
 	if buttons.Length() == 0 && s.Find(`div.collapse-region`).Length() != 0 {
 		return fmt.Errorf("no collapse sections found, but collapse-region found")
@@ -202,7 +202,7 @@ func scrapeCollapseSections(s *goquery.Selection, fn func(title string, content 
 				return err
 			}
 
-			if err := fn(title, content); err != nil {
+			if err := fn(i+1, title, content); err != nil {
 				return fmt.Errorf("process %q: %w", title, err)
 			}
 			return nil
@@ -285,6 +285,7 @@ type facilityPage struct {
 // facilityPageSection is the content of a collapse section which appears to be
 // a schedule group.
 type facilityPageSection struct {
+	Index       int // 1-based, including all collapse sections
 	Label       string
 	ChangesHTML string               // contents of the "schedule changes" blocks
 	Buttons     []facilityPageButton // all buttons
@@ -344,13 +345,13 @@ func extractFacilityPage(doc *goquery.Document) (page facilityPage, err error) {
 		page.SpecialHoursHTML = raw
 	}
 
-	err = scrapeCollapseSections(node, func(label string, content *goquery.Selection) error {
+	err = scrapeCollapseSections(node, func(index int, label string, content *goquery.Selection) error {
 		// we need to determine this here (rather than during parsing) since
 		// other sections look completely different
 		if !strings.Contains(label, "drop-in") && !strings.Contains(label, "schedule") && content.Find(`a[href*="reservation.frontdesksuite"],p:contains("schedules listed in the charts below"),th:contains("Monday")`).Length() == 0 {
 			return nil // probably not a schedule group
 		}
-		section := facilityPageSection{Label: label}
+		section := facilityPageSection{Index: index, Label: label}
 
 		var changes []string
 		for _, scheduleChangeH := range content.Find("h1,h2,h3,h4,h5,h6").FilterFunction(func(i int, s *goquery.Selection) bool {
