@@ -412,6 +412,14 @@ func TestParseDateRange(t *testing.T) {
 
 		// synthetic test cases (dash instead of "to", no separator)
 		{"test{ }January 4 - 14", 1_04_0, 1_14_0},
+		{"test{ }January 4 - March 14", 1_04_0, 3_14_0},
+		{"test{ }Jan 4 - Mar 14", 1_04_0, 3_14_0},
+		{"test{ }January 4, 2026 - March 14, 2026", 2026_01_04_0, 2026_03_14_0},
+		{"test January 4 - March", 0, 0},               // month and day left in prefix, rest isn't a range
+		{"test Jan4 - March 14", 0, 0},                 // month and day left in prefix
+		{"test Sept 4 - March 14 to 20", 0, 0},         // month and day left in prefix
+		{"test January 4 2026 - March", 0, 0},          // month, day, and year left in prefix
+		{"test Summer 4{ - }March 14", 3_14_0, 3_14_0}, // not a month
 
 		// TODO: more
 	} {
@@ -472,6 +480,35 @@ func TestParseDateRange(t *testing.T) {
 			if _, ok := r.To.Day(); !ok {
 				t.Errorf("bad invariant: parseDateRange should have a day set on to")
 			}
+		}
+	}
+}
+
+func TestMonthDayRe(t *testing.T) {
+	for _, tc := range []struct {
+		S        string
+		Any, End bool
+	}{
+		{"test January 4", true, true},
+		{"test Jan4", true, true},
+		{"test sept 4", true, true},
+		{"test January 4, 2026", true, true},
+		{"test Jan 4 2026", true, true},
+		{"Jan 4 - Mar", true, false},
+		{"test Jan 4 test", true, false},
+		{"test January", false, false},
+		{"test Jan 2026", false, false},
+		{"test Jan 123", false, false},
+		{"test Ja 4", false, false},
+		{"test Summer 4", false, false},
+		{"test SUMMAR 4", false, false},
+		{"test Janvier 4", false, false},
+	} {
+		if v := monthDayRe.MatchString(tc.S); v != tc.Any {
+			t.Errorf("expected monthDayRe match on %q to be %t, got %t", tc.S, tc.Any, v)
+		}
+		if v := monthDayEndRe.MatchString(tc.S); v != tc.End {
+			t.Errorf("expected monthDayEndRe match on %q to be %t, got %t", tc.S, tc.End, v)
 		}
 	}
 }

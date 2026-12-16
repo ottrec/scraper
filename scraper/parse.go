@@ -154,7 +154,7 @@ func parseSchedule(loc ref, table facilityPageScheduleTable, facilityName string
 		} else {
 			xerrs = append(xerrs, loc.table(fmt.Sprintf("schedule %q: failed to parse date range %q", schedule.Caption, date), table))
 		}
-	} else if monthNameRe.MatchString(schedule.Caption) {
+	} else if monthNameRe.MatchString(schedule.Caption) || monthDayRe.MatchString(schedule.Caption) {
 		xerrs = append(xerrs, loc.table(fmt.Sprintf("schedule %q: caption has a month name, but no date range was found", schedule.Caption), table))
 	}
 	// " schedule" suffix
@@ -770,6 +770,39 @@ var cutDateRangeNoSepRe = makeCutDateRangeRe(false, true)
 
 var cutDateRangeNoSepAltRe = makeCutDateRangeRe(true, true)
 
+func makeMonthDayRe(end bool) *regexp.Regexp {
+	var b strings.Builder
+	b.WriteString(`(?i)`)         // case-insensitive
+	b.WriteString(`(?:^|[^a-z])`) // start of word
+	b.WriteString(`(?:`)          // month
+	for i := range 12 {
+		x := time.Month(1 + i).String()
+		if i != 0 {
+			b.WriteString(`|`)
+		}
+		b.WriteString(x[:3]) // first 3
+		for _, c := range x[3:] {
+			b.WriteString(`(?:`) // and any number of the following ones
+			b.WriteRune(c)
+		}
+		b.WriteString(strings.Repeat(`)?`, len(x)-3))
+	}
+	b.WriteString(`)`)
+	b.WriteString(`\s*`)        // optional whitespace
+	b.WriteString(`[0-9]{1,2}`) // day
+	if end {
+		b.WriteString(`(?:,?\s*2[0-9]{3})?`) // optional year
+		b.WriteString(`$`)                   // anchor
+	} else {
+		b.WriteString(`(?:$|[^0-9])`) // end of number
+	}
+	return regexp.MustCompile(b.String())
+}
+
+var monthDayRe = makeMonthDayRe(false)
+
+var monthDayEndRe = makeMonthDayRe(true)
+
 // cutDateRange cuts s around the first match of spacs/dash characters followed
 // by a month+space, day+space, or day+comma or day (3 letters) and a
 // non-alphanumeric character. For best results, the string should have already
@@ -777,8 +810,13 @@ var cutDateRangeNoSepAltRe = makeCutDateRangeRe(true, true)
 //
 // note: we do it this way so we can be sure we didn't leave part of a date
 // behind with parseDateRange.
+//
+// If a cut date range leaves a month and day (and optionally a year) at the end
+// of the prefix, it is rejected (to avoid silently losing half of a date range
+// split with a dash instead of the usual "to", e.g., "... Blah January 4 - March
+// 14").
 func cutDateRange(s string) (prefix, dates string, ok bool) {
-	if m := cutDateRangeRe.FindStringSubmatch(s); m != nil {
+	if m := cutDateRangeRe.FindStringSubmatch(s); m != nil && !monthDayEndRe.MatchString(m[1]) {
 		if _, dateValid := parseDateRange(m[2]); !dateValid {
 			if alt := cutDateRangeAltRe.FindStringSubmatch(s); alt != nil {
 				if _, altDateValid := parseDateRange(alt[2]); altDateValid {
@@ -792,7 +830,7 @@ func cutDateRange(s string) (prefix, dates string, ok bool) {
 	// would result in a open or closed date range (but not a single date for
 	// now, since that is more likely to be a truncated date range)
 	for _, re := range []*regexp.Regexp{cutDateRangeNoSepRe, cutDateRangeNoSepAltRe} {
-		if m := re.FindStringSubmatch(s); m != nil {
+		if m := re.FindStringSubmatch(s); m != nil && !monthDayEndRe.MatchString(m[1]) {
 			if r, dateValid := parseDateRange(m[2]); dateValid && r.From != r.To {
 				return strings.TrimSpace(m[1]), m[2], true
 			}
