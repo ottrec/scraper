@@ -366,6 +366,9 @@ func TestParseDateRange(t *testing.T) {
 		// special case (no separator before the date range)
 		{"Nepean Sportsplex - Swim and Aquafit{ }September 14 to December 20", 9_14_0, 12_20_0},
 
+		// special case (dash instead of "to")
+		{"CARDELREC Recreation Complex-Goulbourn - Swimming and Aquafitness{ - }January 4 - March 14", 1_04_0, 3_14_0},
+
 		// synthetic test cases
 		{"test{ - }dummy January 1", 0, 0},
 		{"test{ - }until January 1", 0, 1_01_0},
@@ -394,6 +397,21 @@ func TestParseDateRange(t *testing.T) {
 		{"test January", 0, 0},
 		{"test dummy January 1", 0, 0},        // single date doesn't imply separator fallback (for now)
 		{"test 2 test January 1 to 31", 0, 0}, // stray number prevents fallback (for now)
+
+		// synthetic test cases (dash instead of "to")
+		{"test{ - }January 4 - 14", 1_04_0, 1_14_0},
+		{"test{ - }January 4-March 14", 0, 0},  // no spaces around the dash
+		{"test{ - }January 4 -March 14", 0, 0}, // no space after the dash
+		{"test{ - }January 4- 14", 0, 0},       // no space before the dash
+		{"test{ - }January 4, 2026 - March 14, 2026", 2026_01_04_0, 2026_03_14_0},
+		{"test{ - }Monday - January 5", 1_05_2, 1_05_2},           // dash within a single date
+		{"test{ - }January 4 - 2026", 2026_01_04_0, 2026_01_04_0}, // dash within a single date
+		{"test{ - }January 4 - March 14 - April 1", 0, 0},         // more than one dash
+		{"test{ - }until January 4 - March 14", 0, 0},             // can't both be a range and a one-sided date
+		{"test{ - }January 4 - March", 0, 0},                      // right side has no day
+
+		// synthetic test cases (dash instead of "to", no separator)
+		{"test{ }January 4 - 14", 1_04_0, 1_14_0},
 
 		// TODO: more
 	} {

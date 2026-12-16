@@ -835,6 +835,13 @@ func parseDateRange(s string) (r schema.DateRange, ok bool) {
 	}
 
 	left, ok := parsePart(leftStr)
+	if !ok && !to && !and && !starting && !until && strings.Count(s, "-") == 1 && strings.Contains(s, " - ") {
+		// fallback for "to" date ranges separated with a dash, but only if
+		// there's a space on both sides and it isn't a valid single date
+		// (parseLooseDate accepts dashes between the parts of a date)
+		leftStr, rightStr, to = strings.Cut(s, " - ")
+		left, ok = parsePart(leftStr)
+	}
 	if !ok {
 		return r, false // failed to parse left side or single
 	}
