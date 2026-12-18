@@ -494,11 +494,14 @@ func cutAgeMin(activity string) (string, int, bool) {
 }
 
 // cutReservationRequirement removes the reservations (not) required text
-// (prefixed by an asterisk) from activity.
+// (prefixed by an asterisk or a dash) from activity (dashes first seen on
+// 2026-12 on purcell, macquarrie).
 func cutReservationRequirement(activity string) (string, bool, bool) {
-	if i := strings.LastIndex(activity, "*"); i != -1 {
-		if req, ok := parseReservationRequirement(activity[i:]); ok {
-			return strings.TrimSpace(activity[:i]), req, true
+	for _, sep := range []string{"*", "-"} {
+		if before, after, ok := strings.CutLast(activity, sep); ok {
+			if req, ok := parseReservationRequirement(after); ok {
+				return strings.TrimSpace(before), req, true
+			}
 		}
 	}
 	return activity, false, false

@@ -673,9 +673,14 @@ func TestCleanActivityName(t *testing.T) {
 			"example *requires reservation",
 			"example *reservations required",
 			"example *reservation required",
-			"example *  RESERVATION    ReQuIrEd.    "},
+			"example *  RESERVATION    ReQuIrEd.    ",
+			"example - reservations required",
+			"example \u2013 Reservations required",
+			"example-reservation not required."},
 		{"example *reservations not required. blah blah blah", // unrecognized suffix, don't remove
 			"example *reservations not required. blah blah blah"},
+		{"example - reservations required blah", // unrecognized suffix, don't remove
+			"example - reservations required blah"},
 
 		// reduced capacity
 		{"test - reduced capacity",
