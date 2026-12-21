@@ -92,6 +92,8 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -103,6 +105,9 @@ jobs:
     needs: [test, check]
     name: Update cached pages
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
     if: ${{ github.repository == 'ottrec/scraper' && (github.event_name != 'schedule' || needs.check.outputs.run == 'true') }}
     steps:
       - name: Checkout scraper
@@ -139,12 +144,14 @@ jobs:
           repository: ottrec/data
           branch: cache
           app-id: ${{ vars.OTTREC_SCRAPER_APP_ID }}
-          app-key: ${{ secrets.OTTREC_SCRAPER_PRIVATE_KEY }}
 
   scrape:
     needs: [test, cache]
     name: Scrape cached pages
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - name: Checkout scraper
         uses: actions/checkout@v6
@@ -215,5 +222,4 @@ jobs:
           repository: ottrec/data
           branch: v1
           app-id: ${{ vars.OTTREC_SCRAPER_APP_ID }}
-          app-key: ${{ secrets.OTTREC_SCRAPER_PRIVATE_KEY }}
         if: ${{ github.repository == 'ottrec/scraper' }}
